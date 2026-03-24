@@ -1,0 +1,4 @@
+interface:
+  display_name: "CyclePlay BLE"
+  short_description: "Analyze and modify CyclePlay BLE and OTA flows"
+  default_prompt: "Use $cycleplay-ios-ble to analyze or modify CyclePlay Bluetooth scanning, connection, protocol, or firmware update code."
