@@ -1,6 +1,6 @@
 ---
 name: cycleplay-ios-ble
-description: Use when building, porting, analyzing, modifying, or extracting the iOS BLE module in Swift/OC projects — scanning, connecting, reconnecting, sending data, OTA firmware upgrade, with project-specific UUIDs and firmware APIs that vary per device. Trigger for BLE bugs, OTA changes, protocol tracing, new project porting, or refactoring the Bluetooth module into a reusable package.
+description: Use when building, porting, analyzing, modifying, or extracting the iOS BLE module in Swift/OC projects or Flutter iOS projects — scanning, connecting, reconnecting, sending data, OTA firmware upgrade, with project-specific UUIDs and firmware APIs that vary per device. Trigger for BLE bugs, OTA changes, protocol tracing, new project porting, Flutter iOS BLE integration, or refactoring the Bluetooth module into a reusable package.
 ---
 
 # iOS BLE Module (CyclePlay / Swift + OC + CoreBluetooth)
@@ -170,6 +170,107 @@ BLEFirmwareService.shared.startFRQUpgrade(delegate: self)
 | 重连不生效 | UUID 未持久化 | 确认 `saveCurrentConnectedDevice()` 在连接成功后被调用 |
 | FRQ 设备识别失败 | `isFRQ` 判断依赖服务 UUID | 确认 `kFRQServiceUUID` 与新设备匹配 |
 | OTA 后无法重连 | reconnect UUID 被 OTA 流程清空 | 参考 `restoreLegacyReconnect()` 和 `oldUUID` 恢复逻辑 |
+
+---
+
+---
+
+## Flutter iOS 集成
+
+> 适用场景：Flutter 项目通过 Platform Channel 调用原生 iOS BLE 模块，而非使用 `flutter_blue_plus` 等纯 Dart 包。
+
+### 架构
+
+```
+Flutter (Dart)
+    │  MethodChannel / EventChannel
+    ▼
+AppDelegate / FlutterPlugin (Swift)
+    │
+    ▼
+BLEModule 门面层（XxxBLEService 等）
+    │
+    ▼
+SDK 核心层（BLEManager / NORBluetoothManager）
+```
+
+### Channel 设计建议
+
+| Channel | 类型 | 用途 |
+|---------|------|------|
+| `ble/command` | MethodChannel | 扫描开关、连接、断开、发指令 |
+| `ble/state` | EventChannel | 连接状态、扫描结果推送 |
+| `ble/data` | EventChannel | 设备数据实时推送 |
+| `ble/firmware` | MethodChannel + EventChannel | OTA 触发 + 进度推送 |
+
+### 重连差异（iOS 原生 vs Flutter iOS）
+
+iOS 原生重连依赖 `CBCentralManager` 生命周期与 App 生命周期绑定，Flutter 引擎生命周期与之不完全一致，需注意：
+
+| 场景 | 原生 iOS | Flutter iOS |
+|------|----------|-------------|
+| App 冷启动 | `AppDelegate.didFinishLaunching` 调用 `reConnect()` | 在 `FlutterPlugin.register` 或首个 MethodChannel 调用时触发，**不能依赖 Dart 侧调用** |
+| App 从后台恢复 | `applicationDidBecomeActive` 触发重连 | Flutter 引擎可能尚未恢复，需在原生 `applicationDidBecomeActive` 中直接调用，再通过 EventChannel 通知 Dart |
+| Flutter 热重载 | 不存在 | `CBCentralManager` 不会重建，但 Channel handler 可能丢失，需在 plugin 注册时重新绑定 EventChannel sink |
+| 断开后自动重连 | `didDisconnectPeripheral` → `retrievePeripherals` | 同原生，但重连成功后必须通过 EventChannel 推送状态，Dart 侧才能感知 |
+
+### 关键实现要点
+
+**1. Plugin 注册时恢复重连**
+```swift
+// FlutterBLEPlugin.swift
+public static func register(with registrar: FlutterPluginRegistrar) {
+    let instance = FlutterBLEPlugin()
+    // 绑定 channel
+    instance.setupChannels(registrar)
+    // 原生重连逻辑不依赖 Dart，直接启动
+    BLEService.shared.reconnectIfNeeded()
+}
+```
+
+**2. EventChannel sink 生命周期管理**
+```swift
+// EventChannel 的 sink 在 Flutter 引擎重建时会重新订阅
+// 必须在 onListen 时重新赋值，onCancel 时置 nil
+class BLEStateStreamHandler: NSObject, FlutterStreamHandler {
+    var eventSink: FlutterEventSink?
+    func onListen(withArguments arguments: Any?, eventSink: @escaping FlutterEventSink) -> FlutterError? {
+        self.eventSink = eventSink
+        return nil
+    }
+    func onCancel(withArguments arguments: Any?) -> FlutterError? {
+        self.eventSink = nil
+        return nil
+    }
+}
+```
+
+**3. 连接状态推送**
+```swift
+// BLEService delegate 回调 → EventChannel 推送
+func didChangeConnectionState(_ state: BLEConnectionState, deviceName: String?) {
+    let payload: [String: Any] = ["state": state.rawValue, "name": deviceName ?? ""]
+    stateStreamHandler.eventSink?(payload)
+}
+```
+
+**4. Dart 侧重连监听**
+```dart
+// 不要在 Dart 侧主动触发重连，监听原生推送即可
+_stateChannel.receiveBroadcastStream().listen((event) {
+  final state = event['state'] as String;
+  if (state == 'connected') { /* 更新 UI */ }
+});
+```
+
+### Flutter iOS 移植检查清单
+
+- [ ] 原生重连逻辑在 Plugin `register` 时启动，不依赖 Dart 调用
+- [ ] `applicationDidBecomeActive` 中直接调用重连，不等 Flutter 引擎
+- [ ] EventChannel sink 在 `onListen`/`onCancel` 中正确管理生命周期
+- [ ] OTA 进度通过 EventChannel 推送，不用 MethodChannel 轮询
+- [ ] `Info.plist` 蓝牙权限描述已添加（`NSBluetoothAlwaysUsageDescription`）
+- [ ] Flutter 热重载后验证 Channel handler 是否仍然有效
 
 ---
 
